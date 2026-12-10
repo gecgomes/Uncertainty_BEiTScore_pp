@@ -155,20 +155,35 @@ def load_model_and_may_interpolate_beitscore(ckpt_path, model, model_key, model_
                          "loaded as BEiTScore++ (or the reverse)?")
 
 
-def quantile_bias_offsets(confidence_levels, max_bias):
-    """Initial offsets of the lower and upper quantile heads relative to the median head.
+def quantile_bias_offsets(confidence_levels, max_bias, chained=True):
+    """Initial offsets of the lower and upper quantile heads relative to the median head's bias.
 
-    The offsets follow the standard normal quantiles of the interval ends, scaled so
-    that the outermost one has magnitude |max_bias|:
+    Returns (low, high), one offset per output column of low_quantile_pool and
+    high_quantile_pool. The magnitudes are the standard normal quantiles of the interval
+    ends, scaled so that the largest is |max_bias|: with max_bias = -2.5 and confidence
+    levels [0.9, 0.85, 0.8, 0.75, 0.7], they range from 1.58 to 2.5.
 
-        offset(q) = Phi^-1(q) / max_j |Phi^-1(q_j)| * max_bias
+    Chained head (chained=True, the released BEiTScore++ checkpoints). The heads output
+    ratios, not quantiles: each lower bound is sigmoid(z) times the next bound inward,
+    each upper bound the next bound inward plus sigmoid(z) times its distance to 1. The
+    lower heads get positive offsets and the upper heads negative ones, so every step
+    starts small and the initial intervals are narrow; they widen during training. The
+    lower offsets are sorted in increasing order on purpose, so the innermost lower step
+    (column -1) gets +2.5 and the outermost (column 0) +1.58: the inner lower quantiles
+    start close to the median, and the larger steps come further out. On the upper side
+    the innermost step (column 0) gets -1.58 and the outermost (column -1) -2.5. The order
+    only places the inner quantiles: the ends of the interval are the median times the
+    product of the step ratios (on the distance to 1 for the upper end), so they do not
+    depend on it. This is the initialisation of the released checkpoints.
 
-    With max_bias = -2.5 and confidence levels [0.9, 0.85, 0.8, 0.75, 0.7], the lower
-    heads start between +1.58 and +2.5 above the median head's bias and the upper heads
-    between -1.58 and -2.5 below it. In the chained head the lower bounds are
-    sigmoid(z) * median and the upper bounds median + sigmoid(z) * (1 - median), so
-    these offsets make the initial intervals narrow; they widen during training. This
-    is the initialisation used for the released BEiTScore++ checkpoints.
+    Independent heads (chained=False). Each head outputs its quantile directly,
+    sigmoid(z_median + offset), so the offsets must keep every lower head below the median
+    and every upper head above it:
+
+        offset(q) = Phi^-1(q) / max_j |Phi^-1(q_j)| * |max_bias|
+
+    with the columns in increasing quantile level, as in the model's output. With the
+    defaults and a median of 0.5, the initial quantiles range from 0.08 to 0.92, in order.
     """
     from scipy.stats import norm
 
@@ -176,6 +191,10 @@ def quantile_bias_offsets(confidence_levels, max_bias):
     high_q = sorted(1 - (1 - p) / 2 for p in confidence_levels)
     low_probit = torch.tensor([norm.ppf(q) for q in low_q], dtype=torch.float32)
     high_probit = torch.tensor([norm.ppf(q) for q in high_q], dtype=torch.float32)
+    if not chained:
+        magnitude = abs(max_bias)
+        return (low_probit / low_probit.abs().max() * magnitude,
+                high_probit / high_probit.abs().max() * magnitude)
     low = torch.sort(low_probit / low_probit.abs().max() * max_bias).values
     high = high_probit / high_probit.abs().max() * max_bias
     return low, high
@@ -186,7 +205,7 @@ def load_model_and_may_interpolate_beitscorepp(args, ckpt_path, model, model_key
 
     The BEiTScore head (head.0 to head.3) becomes the trunk and the median head; the
     lower and upper heads copy the median head's weights, with the bias offsets of
-    `quantile_bias_offsets(model.quantiles, args.bias)`.
+    `quantile_bias_offsets(model.quantiles, args.bias, model.chained_construction)`.
     """
     checkpoint_model = read_checkpoint(ckpt_path, model_key)
     remapped_state = {}
@@ -204,7 +223,8 @@ def load_model_and_may_interpolate_beitscorepp(args, ckpt_path, model, model_key
                 remapped_state[low_k] = v.repeat(state_dict[low_k].shape[0], 1)
                 remapped_state[high_k] = v.repeat(state_dict[high_k].shape[0], 1)
             elif k.endswith(".bias"):
-                low_biases, high_biases = quantile_bias_offsets(list(model.quantiles), args.bias)
+                low_biases, high_biases = quantile_bias_offsets(list(model.quantiles), args.bias,
+                                                                chained=model.chained_construction)
                 assert len(low_biases) == state_dict[low_k].shape[0], "one lower head per confidence level"
                 assert len(high_biases) == state_dict[high_k].shape[0], "one upper head per confidence level"
                 print("Low Biases:", low_biases)

@@ -92,8 +92,10 @@ def get_args():
     parser.add_argument('--benchmark', type=str, choices=['stage1', 'regression', 'quant'], default="stage1", required=False, help='Select the benchmark')
     parser.add_argument('--bias', type=float, default=-2.5,
                         help='Initial offset of the lower and upper quantile heads (BEiTScore++). '
-                             'It is probit-scaled: the outermost quantile gets the full offset, '
-                             'with opposite signs on the two sides (see models/checkpoint.py)')
+                             'It is probit-scaled, with opposite signs on the two sides. Chained head: '
+                             'the lower heads start above and the upper heads below the median bias, so the '
+                             'initial intervals are narrow. Independent heads: each head starts on its own '
+                             'side of the median (see quantile_bias_offsets in models/checkpoint.py)')
     parser.add_argument('--median_weight', '--coef', dest='median_weight', type=float, default=1.0,
                         help='Weight of the L1 term on the median in the BEiTScore++ loss')
     parser.add_argument('--use_clusters', action=argparse.BooleanOptionalAction, default=None,

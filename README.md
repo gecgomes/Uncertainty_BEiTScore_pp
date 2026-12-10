@@ -5,6 +5,8 @@ Code for two reference-free image captioning metrics built on a BEiT-3 cross-enc
 - **BEiTScore** ([arXiv:2605.21728](https://arxiv.org/abs/2605.21728)) predicts one quality score per image and caption. It is initialised from a BEiT-3 VQA checkpoint, trained in two stages (binary alignment with LLM-generated negatives, then regression on human ratings), and evaluated on correlation, error-detection and long-caption benchmarks, including the LongCapVLCP benchmark introduced with it.
 - **BEiTScore++** ([Findings of EMNLP 2026](https://aclanthology.org/2026.findings-emnlp.2160/)) extends BEiTScore with a quantile head. For each image and caption it returns the predicted median of the human rating together with a confidence interval, built by a chained construction that rules out quantile crossing and calibrated post hoc with conformal risk control.
 
+**Contents:** [Installation](#installation) · [Quick start](#quick-start) · [Download](#download) · [Repository layout](#repository-layout) · [Training](#training) · [Evaluation](#evaluation) · [Baselines](#baselines) · [Errata](#errata-beitscore-paper) · [Citation](#citation)
+
 ## Installation
 
 ```bash
@@ -19,6 +21,29 @@ For another CUDA version, install it first from the PyTorch index, for example `
 `configs/paths.sh` puts everything in `data/`, `models/` and `outputs/` at the root of the repository.
 To use other folders, for example on a larger disk, set `BEITSCORE_DATA`, `BEITSCORE_MODELS` or `BEITSCORE_OUTPUT` before sourcing it (in `~/.bashrc` or a job script); the file keeps any value already set.
 The Stage-1 data alone takes about 150 GB.
+
+## Quick start
+
+To score captions you only need the released models (no training or benchmark data):
+
+```bash
+python scripts/download_release.py models
+```
+
+```python
+from beitscore import BEiTScore, BEiTScorePP
+
+images = ["dog.jpg", "street.jpg"]                      # paths or PIL images
+captions = ["A dog catches a frisbee.", "A red bus on a busy street."]
+
+BEiTScore.from_pretrained("large").score(images, captions)        # array of scores in [0, 1]
+
+out = BEiTScorePP.from_pretrained("large").score(images, captions)
+out["median"], out["low"], out["high"]                            # calibrated 90% interval
+```
+
+`from_pretrained` uses the GPU when one is available (`device="cpu"` forces the CPU) and `"base"` loads the smaller models.
+`BEiTScorePP.score(..., calibrated=False)` gives the raw intervals and `return_quantiles=True` all 11 outputs.
 
 ## Download
 
@@ -115,22 +140,6 @@ Each one ends up in `$BEITSCORE_DATA/<name>/<name>.pkl`, with its images in `$BE
 Every human rating of an image-caption pair is kept, and the correlation repeats the metric score once per rating, as in CLIPScore, so the numbers are comparable with the papers.
 [docs/benchmarks.md](docs/benchmarks.md) gives the source of each benchmark and the choices that follow the papers (VALSE validated instances, Composite score).
 
-## Quick start
-
-```python
-from beitscore import BEiTScore, BEiTScorePP
-
-images = ["dog.jpg", "street.jpg"]                      # paths or PIL images
-captions = ["A dog catches a frisbee.", "A red bus on a busy street."]
-
-BEiTScore.from_pretrained("large").score(images, captions)        # array of scores in [0, 1]
-
-out = BEiTScorePP.from_pretrained("large").score(images, captions)
-out["median"], out["low"], out["high"]                            # calibrated 90% interval
-```
-
-`BEiTScorePP.score(..., calibrated=False)` gives the raw intervals and `return_quantiles=True` all 11 outputs.
-
 ## Repository layout
 
 | Path | Content |
@@ -160,6 +169,10 @@ Training starts from Microsoft's BEiT-3 checkpoints. Download them from https://
 
 Every run is written to `$BEITSCORE_OUTPUT/finetuning/<task>/run-<n>/`, with `checkpoint-best.pth` selected on the validation split; the test evaluation uses that checkpoint.
 Without flags, `--benchmark quant` trains the BEiTScore++ paper model: chained head, centered interval loss, cluster batching, bias offset −2.5, patience 15.
+The lower and upper heads start from the median head's weights, shifted by the bias offset (`--bias`, see `quantile_bias_offsets` in `beitscore/models/checkpoint.py`).
+In the chained head they predict steps away from the median, and the offsets make those steps small, so training starts from narrow intervals (about [0.26, 0.74] for a median of 0.5).
+On the lower side the smallest steps come first, so the inner lower quantiles start close to the median and the larger steps come further out.
+With `--no-chained_construction` each head predicts its quantile directly, and the offsets are signed so that every lower quantile starts below the median and every upper one above it (about [0.08, 0.92] for a median of 0.5).
 
 After training a BEiTScore++ model, calibrate it before evaluating its intervals:
 
@@ -167,9 +180,23 @@ After training a BEiTScore++ model, calibrate it before evaluating its intervals
 python scripts/beitscore_pp/calibrate.py --model_size large --use_run <run>
 ```
 
-The 90% interval is calibrated with conformal risk control in its upper-confidence-bound form (Bates et al., 2021): a Hoeffding bound with δ = 0.05, so that the miscoverage of the calibrated intervals is at most 10% with probability at least 95%, under exchangeability with the calibration data. `scripts/beitscore_pp/calibrate.py --bound` also accepts `bentkus` and `hb` (the minimum of the Hoeffding and Bentkus bounds); in every cluster, n in the bound is the cluster size.
-Calibration searches a scale ω and a bias β (Equations 3 and 4 of the paper) inside each image cluster of the calibration set, and keeps the most conservative pair.
-`--no_clustering` calibrates over the whole set; `--strict` also accounts for the search over β in the bound.
+The 90% interval is calibrated with conformal risk control in its upper-confidence-bound form (Bates et al., 2021), with a Hoeffding bound and δ = 0.05.
+Calibration searches a scale ω and a bias β (Equations 3 and 4 of the paper) that bring the upper confidence bound on the miscoverage below 10% while keeping the intervals as narrow as possible.
+By default, as in the paper, this search runs inside every image cluster of the calibration set with at least 30 instances, using the cluster size as n in the bound, and the most conservative pair is kept: the one whose intervals are widest on average over the whole calibration set.
+
+| Option | Effect |
+|---|---|
+| `--bound bentkus`, `--bound hb` | Bentkus bound, or the minimum of the Hoeffding and Bentkus bounds, instead of Hoeffding |
+| `--no_clustering` | One calibration over the whole set |
+| `--strict` | Accounts for the search over β in the bound (δ divided by the 1,000 candidates), and checks whether the raw intervals already meet the target with the bound rather than with the empirical miscoverage |
+| `--target`, `--delta`, `--min_cluster_size` | Target coverage (0.90), δ (0.05), smallest cluster calibrated (30) |
+
+What is guaranteed depends on these options.
+With `--strict --no_clustering`, the miscoverage of the calibrated intervals is at most 10% with probability at least 1 − δ, under exchangeability with the calibration data.
+Without `--strict` (the default, and the published results), δ is not adjusted for the search over β, so the 95% confidence holds for each candidate pair but not for the pair selected.
+With clustering, each cluster's pair carries that guarantee for its own cluster, and keeping the widest pair is a conservative choice for the whole set, not a separate guarantee.
+With `--strict`, clusters too small to reach the target under the adjusted δ (below about 95 instances with the defaults) are skipped, and the script prints which ones.
+
 The result is written to `calibration.json`, which the evaluation and the scoring API read.
 
 ## Evaluation
@@ -276,7 +303,8 @@ python baselines/make_table.py --benchmarks vela --vela_targets desc pca_harmoni
 - Equation 4 of the paper should read û = min(1, (u − m)·ω + m + β); the code uses the correct form.
 - The regression head has one hidden layer of 216 units, not two layers of 256.
 - Both backbones use patch size 16 at 480 × 480 pixels; "B/32" and "L/14" in Table 2 and Figure 6 refer to BEiTScore++-B and BEiTScore++-L.
-- The bias offset of −2.5 is probit-scaled rather than subtracted uniformly: the lower heads start between 1.58 and 2.5 above the median head's bias and the upper heads between 1.58 and 2.5 below it, so the initial intervals are narrow (see `quantile_bias_offsets` in `beitscore/models/checkpoint.py`).
+- The bias offset of −2.5 is probit-scaled rather than subtracted uniformly: in the chained head the lower heads start between 1.58 and 2.5 above the median head's bias and the upper heads between 1.58 and 2.5 below it, so the initial intervals are narrow (see `quantile_bias_offsets` in `beitscore/models/checkpoint.py`).
+- The ablation with independent quantile heads and the pinball loss was initialised with the same offsets as the chained head. For independent heads these put every lower quantile above the median and every upper quantile below it at the start of training. The code now initialises independent heads with offsets of the correct sign, so rerunning `configs/runs/beitscorepp_large_ablation_unconstrained_pinball.sh` can give results different from the published ones.
 
 ## Citation
 
